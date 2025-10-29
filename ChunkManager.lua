@@ -1,20 +1,28 @@
--- ChunkManager.lua ? DC streaming (one-tall band) with LOD, edge preloading, manager-VM pool ops
+-- ChunkManager.lua ? DC streaming with LOD, vertical stacking, edge preloading, manager-VM pool ops
 -- All mesh pool mutations happen inside MesherManagerActor ("commitChunk"/"unloadChunk").
--- Exposes :updateAround(...) (TerrainClient calls this) and uses :step(centerXZ) internally.
+-- Exposes :updateAround(...) (TerrainClient calls this) and uses :step(centerPos) internally.
 
 local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local SDF = require(ReplicatedStorage.Modules.SDF)
 
 local ChunkManager = {}
 ChunkManager.__index = ChunkManager
 
 export type Settings = {
-	VoxelSize: number,        -- base voxel size (studs)
-	CellsPerAxis: number,     -- base XZ cells per chunk (e.g., 64)
-	YCells: number,           -- vertical thickness (cells)
-	RenderRadius: number,     -- chunk rings around camera (0 = only current)
-	PreloadEdge: number?,     -- studs from chunk edge to pre-upgrade neighbors
-	MaxWorkers: number,       -- number of worker Actors
-	LODBands: { {maxDist: number, factor: number} }?, -- from near to far
+        VoxelSize: number,        -- base voxel size (studs)
+        CellsPerAxis: number,     -- base XZ cells per chunk (e.g., 64)
+        YCells: number,           -- vertical thickness (cells)
+        RenderRadius: number,     -- chunk rings around camera (0 = only current)
+        PreloadEdge: number?,     -- studs from chunk edge to pre-upgrade neighbors
+        MaxWorkers: number,       -- number of worker Actors
+        LODBands: { {maxDist: number, factor: number} }?, -- from near to far
+        VerticalRadius: number?,  -- symmetric vertical band count (if VerticalSpan absent)
+        VerticalSpan: { Min: number?, Max: number? }?, -- explicit relative vertical range (in chunks)
+        VerticalMargin: number?,  -- studs to extend estimated height bounds vertically
+        BaseSurfaceOffset: number?, -- base surface offset in voxels (shared with Worker)
+        HeightCacheDuration: number?, -- seconds to keep height bounds cached per column
 }
 
 -- ========== Manager Actor bridge ==========
@@ -97,15 +105,20 @@ end
 -- ========== Constructor ==========
 function ChunkManager.new(actorTemplate: Instance, settings: Settings)
 	local self = setmetatable({}, ChunkManager)
-	self.settings     = settings
-	self.actorTemplate= actorTemplate
+        self.settings      = settings
+        self.actorTemplate = actorTemplate
 
-	self.activeChunks = {}   -- key -> marker BoolValue
-	self.pending      = {}   -- key -> worker record
-	self.workers      = {}   -- { {Actor=Actor, Busy=bool}, ... }
-	self.freeWorkers  = {}   -- stack of available worker records
-	self.chunkLOD     = {}   -- key -> current lodIdx
-	self.pendingLOD   = {}   -- key -> lodIdx being computed
+        self.activeChunks  = {}   -- key -> marker BoolValue
+        self.pending       = {}   -- key -> worker record
+        self.workers       = {}   -- { {Actor=Actor, Busy=bool}, ... }
+        self.freeWorkers   = {}   -- stack of available worker records
+        self.chunkLOD      = {}   -- key -> current lodIdx
+        self.pendingLOD    = {}   -- key -> lodIdx being computed
+
+        self.baseSurfaceOffset = settings.BaseSurfaceOffset or 2.0
+        self.groundOffsetStuds = self.baseSurfaceOffset * settings.VoxelSize
+        self.verticalBoundsCache = {} -- "cx:cz" -> {Min, Max, Expire}
+        self.heightCacheDuration = settings.HeightCacheDuration or 1.25
 
 	-- Job queue: holds chunk requests that could not be dispatched due to lack
 	-- of available workers.  The key maps to a job table containing chunk
@@ -133,19 +146,20 @@ function ChunkManager.new(actorTemplate: Instance, settings: Settings)
 end
 
 -- ========== Dispatch ==========
-function ChunkManager:dispatch(cx: number, cz: number, lodIdx: number, factor: number, origin: Vector3, dims: Vector3int16)
-	local key = keyFor(cx, 0, cz)
-	-- If no free workers, queue the job for later dispatch.  Overwrite any
-	-- existing queued job for the same key so that only the latest LOD
-	-- request is kept.  Mark the lod as pending to avoid requeueing.
-	if #self.freeWorkers <= 0 then
-		self.jobQueue[key] = {
-			cx    = cx,
-			cz    = cz,
-			lodIdx= lodIdx,
-			factor= factor,
-			origin= origin,
-			dims  = dims,
+function ChunkManager:dispatch(cx: number, cy: number, cz: number, lodIdx: number, factor: number, origin: Vector3, dims: Vector3int16)
+        local key = keyFor(cx, cy, cz)
+        -- If no free workers, queue the job for later dispatch.  Overwrite any
+        -- existing queued job for the same key so that only the latest LOD
+        -- request is kept.  Mark the lod as pending to avoid requeueing.
+        if #self.freeWorkers <= 0 then
+                self.jobQueue[key] = {
+                        cx    = cx,
+                        cy    = cy,
+                        cz    = cz,
+                        lodIdx= lodIdx,
+                        factor= factor,
+                        origin= origin,
+                        dims  = dims,
 		}
 		self.pendingLOD[key] = lodIdx
 		return
@@ -153,129 +167,252 @@ function ChunkManager:dispatch(cx: number, cz: number, lodIdx: number, factor: n
 	local worker = table.remove(self.freeWorkers, #self.freeWorkers)
 	worker.Busy = true
 
-	worker.Actor:SendMessage("generateMesh", {
-		Key = key,
-		Origin = origin,
-		VoxelSize = self.settings.VoxelSize * factor,
-		BaseVoxelSize = self.settings.VoxelSize,
-		Dims = dims,
-		LODLevel = lodIdx,
-	})
-	self.pending[key] = worker
-	self.pendingLOD[key] = lodIdx
+        worker.Actor:SendMessage("generateMesh", {
+                Key = key,
+                Origin = origin,
+                VoxelSize = self.settings.VoxelSize * factor,
+                BaseVoxelSize = self.settings.VoxelSize,
+                Dims = dims,
+                LODLevel = lodIdx,
+                ChunkIndexY = cy,
+                BaseSurfaceOffset = self.baseSurfaceOffset,
+        })
+        self.pending[key] = worker
+        self.pendingLOD[key] = lodIdx
 end
 
--- ========== Main step (expects XZ world center) ==========
-function ChunkManager:step(centerXZ: Vector2)
-	local s        = self.settings
-	local baseVox  = s.VoxelSize
-	local baseY    = s.YCells
-	local baseN    = s.CellsPerAxis
-	local radius   = s.RenderRadius
-	local preload  = s.PreloadEdge or 0
+-- ========== Main step (expects 3D world center) ==========
+function ChunkManager:step(centerPos: Vector3)
+        local s        = self.settings
+        local baseVox  = s.VoxelSize
+        local baseY    = s.YCells
+        local baseN    = s.CellsPerAxis
+        local radius   = s.RenderRadius
+        local preload  = s.PreloadEdge or 0
 
-	local bands = s.LODBands or {
-		{ maxDist = radius * baseN * baseVox * 0.45, factor = 2 },
-		{ maxDist = radius * baseN * baseVox * 0.85, factor = 4 },
-		{ maxDist = math.huge,                        factor = 8 },
-	}
+        local bands = s.LODBands or {
+                { maxDist = radius * baseN * baseVox * 0.45, factor = 2 },
+                { maxDist = radius * baseN * baseVox * 0.85, factor = 4 },
+                { maxDist = math.huge,                        factor = 8 },
+        }
 
-	local chunkSize = baseVox * baseN
-	local wx = math.floor(centerXZ.X / chunkSize)
-	local wz = math.floor(centerXZ.Y / chunkSize)
-	local lx = centerXZ.X - wx * chunkSize
-	local lz = centerXZ.Y - wz * chunkSize
+        local chunkSize   = baseVox * baseN
+        local chunkHeight = baseVox * baseY
+        local wx = math.floor(centerPos.X / chunkSize)
+        local wz = math.floor(centerPos.Z / chunkSize)
+        local wy = math.floor(centerPos.Y / chunkHeight)
+        local lx = centerPos.X - wx * chunkSize
+        local lz = centerPos.Z - wz * chunkSize
 
-	local wanted: {[string]: boolean} = {}
+        local span = s.VerticalSpan
+        local spanMin = span and math.floor(span.Min or 0) or -math.floor(s.VerticalRadius or 0)
+        local spanMax = span and math.floor(span.Max or 0) or math.floor(s.VerticalRadius or 0)
+        if spanMin > spanMax then spanMin, spanMax = spanMax, spanMin end
 
-	local function ensureMarker(key)
-		local m = self.activeChunks[key]
-		if m then return m end
-		local v = Instance.new("BoolValue")
-		v.Name = key; v.Value = false
-		v:SetAttribute("JobNonce", 0)
-		v:SetAttribute("Pending", true)
-		v.Parent = self.chunkFolder
-		self.activeChunks[key] = v
-		return v
-	end
+        local verticalMargin = s.VerticalMargin or (chunkHeight * 0.35)
+        local heightCacheDuration = self.heightCacheDuration
+        local columnCache = self.verticalBoundsCache
+        local baseOffset = self.groundOffsetStuds
+        local seenColumns: {[string]: boolean} = {}
+        local canEstimate = typeof(SDF.estimateHeightRange) == "function"
 
-	-- request helper; can force a specific lodIdx (0 = highest)
-	local function request(dx: number, dz: number, forcedLodIdx: number?)
-		local cx, cz = wx + dx, wz + dz
-		-- compute distance metrics for LOD selection
-		local ringDist = math.max(math.abs(dx), math.abs(dz)) -- Chebyshev (rings)
-		local chunkCenter = Vector3.new((wx+dx)*chunkSize + chunkSize*0.5, 0, (wz+dz)*chunkSize + chunkSize*0.5)
-		local studsDist = (chunkCenter - Vector3.new(centerXZ.X,0,centerXZ.Y)).Magnitude
+        local wanted: {[string]: boolean} = {}
 
-		-- pick LOD
-		local factor, lodIdx
-		if forcedLodIdx ~= nil then
-			lodIdx = forcedLodIdx
-			local band = bands[lodIdx + 1]
-			factor = band and band.factor or 1
-		else
-			factor, lodIdx = chooseLODFactorSmart(bands, ringDist, studsDist, s)
-		end
+        local function ensureMarker(key: string, cx: number, cy: number, cz: number)
+                local m = self.activeChunks[key]
+                if m then
+                        pcall(function()
+                                m:SetAttribute("cx", cx)
+                                m:SetAttribute("cy", cy)
+                                m:SetAttribute("cz", cz)
+                        end)
+                        return m
+                end
+                local v = Instance.new("BoolValue")
+                v.Name = key; v.Value = false
+                v:SetAttribute("JobNonce", 0)
+                v:SetAttribute("Pending", true)
+                pcall(function()
+                        v:SetAttribute("cx", cx)
+                        v:SetAttribute("cy", cy)
+                        v:SetAttribute("cz", cz)
+                end)
+                v.Parent = self.chunkFolder
+                self.activeChunks[key] = v
+                return v
+        end
 
-		local dims   = dimsFor(factor, baseN, baseY)
-		local origin = Vector3.new((wx+dx)*chunkSize, 0, (wz+dz)*chunkSize)
+        local function verticalRangeForChunk(cx: number, cz: number): (number, number)
+                local columnKey = string.format("%d:%d", cx, cz)
+                seenColumns[columnKey] = true
 
-		-- Compose a key for this chunk and mark it as wanted.  No splitting: each
-		-- chunk uses a single pooled mesh entry regardless of LOD.  If the LOD
-		-- needs changing and no job is pending, dispatch a new job.
-		local key = keyFor(cx, 0, cz)
-		wanted[key] = true
-		ensureMarker(key)
-		local currentLOD = self.chunkLOD[key]
-		local isPending  = (self.pending[key] ~= nil)
-		if (not currentLOD) or (lodIdx ~= currentLOD and not isPending) then
-			self:dispatch(cx, cz, lodIdx, factor, origin, dims)
-		end
-	end
+                if not canEstimate then
+                        local minCy = wy + spanMin
+                        local maxCy = wy + spanMax
+                        if minCy > maxCy then
+                                minCy, maxCy = maxCy, minCy
+                        end
+                        return minCy, maxCy
+                end
 
-	-- === Square streaming ===
-	-- 1) Base requests for the visible square, using bands.  To ensure that
-	-- nearby chunks are dispatched before distant ones when worker threads
-	-- are limited, iterate outward in rings (Chebyshev distance) from the
-	-- player.  ringIter(r) returns the perimeter cells of the ring at
-	-- distance r.  By processing smaller rings first, we prioritize
-	-- high-detail chunks and avoid skipping near terrain even when the
-	-- queue is saturated with far jobs.
-	for r = 0, radius do
-		local coords = ringIter(r)
-		for _,coord in ipairs(coords) do
-			local dx, dz = coord[1], coord[2]
-			request(dx, dz)
-		end
-	end
+                local now = os.clock()
+                local cache = columnCache[columnKey]
+                if (not cache) or (cache.Expire < now) then
+                        local originX = cx * chunkSize
+                        local originZ = cz * chunkSize
+                        local minH, maxH = SDF.estimateHeightRange(originX, originZ, chunkSize, baseOffset)
+                        minH -= verticalMargin
+                        maxH += verticalMargin
+                        local minCyEst = math.floor(minH / chunkHeight)
+                        local maxCyEst = math.floor(maxH / chunkHeight)
+                        cache = {
+                                Min = minCyEst,
+                                Max = maxCyEst,
+                                Expire = now + heightCacheDuration,
+                        }
+                        columnCache[columnKey] = cache
+                end
 
-	-- 2) Edge pre-upgrade: as you near a boundary within this chunk, force neighbors to LOD0
-	if preload > 0 then
-		local nearLeft   = (lx <= preload)
-		local nearRight  = (chunkSize - lx <= preload)
-		local nearFront  = (lz <= preload)
-		local nearBack   = (chunkSize - lz <= preload)
+                local minCy = cache.Min
+                local maxCy = cache.Max
+                local spanMinAbs = wy + spanMin
+                local spanMaxAbs = wy + spanMax
+                if spanMinAbs <= spanMaxAbs then
+                        minCy = math.min(minCy, spanMinAbs)
+                        maxCy = math.max(maxCy, spanMaxAbs)
+                else
+                        minCy = math.min(minCy, spanMaxAbs)
+                        maxCy = math.max(maxCy, spanMinAbs)
+                end
+                if minCy > maxCy then
+                        minCy, maxCy = maxCy, minCy
+                end
+                return minCy, maxCy
+        end
 
-		-- cardinals
-		if nearLeft  then request(-1,  0, 0) end
-		if nearRight then request( 1,  0, 0) end
-		if nearFront then request( 0, -1, 0) end
-		if nearBack  then request( 0,  1, 0) end
+        local function eachVertical(minCy: number, maxCy: number, callback)
+                if minCy > maxCy then
+                        return
+                end
+                if wy >= minCy and wy <= maxCy then
+                        callback(wy)
+                        local offset = 1
+                        while true do
+                                local visited = false
+                                local below = wy - offset
+                                local above = wy + offset
+                                if below >= minCy then
+                                        callback(below)
+                                        visited = true
+                                end
+                                if above <= maxCy then
+                                        callback(above)
+                                        visited = true
+                                end
+                                if not visited then
+                                        break
+                                end
+                                offset += 1
+                        end
+                else
+                        if wy < minCy then
+                                for cy = minCy, maxCy do
+                                        callback(cy)
+                                end
+                        else
+                                for cy = maxCy, minCy, -1 do
+                                        callback(cy)
+                                end
+                        end
+                end
+        end
 
-		-- diagonals for corner walking
-		if nearLeft   and nearFront then request(-1, -1, 0) end
-		if nearLeft   and nearBack  then request(-1,  1, 0) end
-		if nearRight  and nearFront then request( 1, -1, 0) end
-		if nearRight  and nearBack  then request( 1,  1, 0) end
-	end
+        local function request(dx: number, dz: number, forcedLodIdx: number?, overrideMinCy: number?, overrideMaxCy: number?)
+                local cx, cz = wx + dx, wz + dz
+                local columnKey = string.format("%d:%d", cx, cz)
+                seenColumns[columnKey] = true
+                local minCy, maxCy
+                if overrideMinCy ~= nil or overrideMaxCy ~= nil then
+                        local minOverride = overrideMinCy or overrideMaxCy or wy
+                        local maxOverride = overrideMaxCy or overrideMinCy or wy
+                        if minOverride > maxOverride then
+                                minCy, maxCy = maxOverride, minOverride
+                        else
+                                minCy, maxCy = minOverride, maxOverride
+                        end
+                else
+                        minCy, maxCy = verticalRangeForChunk(cx, cz)
+                end
 
-	-- finalize any completed jobs (marker.Value is set true by ManagerInbox on commit)
-	for k, worker in pairs(self.pending) do
-		local marker = self.activeChunks[k]
-		if marker and marker.Value == true then
-			self.pending[k] = nil
-			self.chunkLOD[k] = self.pendingLOD[k] or 0
+                eachVertical(minCy, maxCy, function(cy: number)
+                        local ringDist = math.max(math.max(math.abs(dx), math.abs(dz)), math.abs(cy - wy))
+                        local chunkCenter = Vector3.new((cx + 0.5) * chunkSize, (cy + 0.5) * chunkHeight, (cz + 0.5) * chunkSize)
+                        local studsDist = (chunkCenter - centerPos).Magnitude
+
+                        local factor, lodIdx
+                        if forcedLodIdx ~= nil then
+                                lodIdx = forcedLodIdx
+                                local band = bands[lodIdx + 1]
+                                factor = band and band.factor or 1
+                        else
+                                factor, lodIdx = chooseLODFactorSmart(bands, ringDist, studsDist, s)
+                        end
+
+                        local dims   = dimsFor(factor, baseN, baseY)
+                        local origin = Vector3.new(cx * chunkSize, cy * chunkHeight, cz * chunkSize)
+
+                        local key = keyFor(cx, cy, cz)
+                        wanted[key] = true
+                        ensureMarker(key, cx, cy, cz)
+                        local currentLOD = self.chunkLOD[key]
+                        local isPending  = (self.pending[key] ~= nil) or (self.pendingLOD[key] ~= nil)
+                        if (not currentLOD) or (lodIdx ~= currentLOD and not isPending) then
+                                self:dispatch(cx, cy, cz, lodIdx, factor, origin, dims)
+                        end
+                end)
+        end
+
+        for r = 0, radius do
+                local coords = ringIter(r)
+                for _, coord in ipairs(coords) do
+                        local dx, dz = coord[1], coord[2]
+                        request(dx, dz)
+                end
+        end
+
+        if preload > 0 then
+                local nearLeft   = (lx <= preload)
+                local nearRight  = (chunkSize - lx <= preload)
+                local nearFront  = (lz <= preload)
+                local nearBack   = (chunkSize - lz <= preload)
+
+                local function preloadRequest(dx: number, dz: number)
+                        request(dx, dz, 0, wy, wy)
+                end
+
+                if nearLeft  then preloadRequest(-1,  0) end
+                if nearRight then preloadRequest( 1,  0) end
+                if nearFront then preloadRequest( 0, -1) end
+                if nearBack  then preloadRequest( 0,  1) end
+
+                if nearLeft   and nearFront then preloadRequest(-1, -1) end
+                if nearLeft   and nearBack  then preloadRequest(-1,  1) end
+                if nearRight  and nearFront then preloadRequest( 1, -1) end
+                if nearRight  and nearBack  then preloadRequest( 1,  1) end
+        end
+
+        for columnKey, _ in pairs(columnCache) do
+                if not seenColumns[columnKey] then
+                        columnCache[columnKey] = nil
+                end
+        end
+
+        -- finalize any completed jobs (marker.Value is set true by ManagerInbox on commit)
+        for k, worker in pairs(self.pending) do
+                local marker = self.activeChunks[k]
+                if marker and marker.Value == true then
+                        self.pending[k] = nil
+                        self.chunkLOD[k] = self.pendingLOD[k] or 0
 			self.pendingLOD[k] = nil
 			worker.Busy = false
 			table.insert(self.freeWorkers, worker)
@@ -293,18 +430,18 @@ function ChunkManager:step(centerXZ: Vector2)
 	-- Dispatch queued jobs while there are free workers and remaining queued jobs.
 	-- This ensures that all requested chunks are eventually processed, even if
 	-- MaxWorkers limits were exceeded on previous frames.
-	for key, job in pairs(self.jobQueue) do
-		if #self.freeWorkers <= 0 then
-			break
-		end
-		-- Remove from queue and dispatch
-		self.jobQueue[key] = nil
-		self:dispatch(job.cx, job.cz, job.lodIdx, job.factor, job.origin, job.dims)
-	end
+        for key, job in pairs(self.jobQueue) do
+                if #self.freeWorkers <= 0 then
+                        break
+                end
+                -- Remove from queue and dispatch
+                self.jobQueue[key] = nil
+                self:dispatch(job.cx, job.cy, job.cz, job.lodIdx, job.factor, job.origin, job.dims)
+        end
 
-	-- cleanup: anything not wanted gets unloaded by the manager
-	for k, marker in pairs(self.activeChunks) do
-		if not wanted[k] then
+        -- cleanup: anything not wanted gets unloaded by the manager
+        for k, marker in pairs(self.activeChunks) do
+                if not wanted[k] then
 			requestUnloadOnManager(k)
 			if marker and marker.Parent then marker:Destroy() end
 			self.activeChunks[k] = nil
@@ -317,17 +454,16 @@ end
 
 -- ========== Back-compat wrapper ==========
 function ChunkManager:updateAround(pos)
-	local centerXZ: Vector2
-	if typeof(pos) == "Vector3" then
-		centerXZ = Vector2.new(pos.X, pos.Z)
-	elseif typeof(pos) == "Vector2" then
-		centerXZ = pos
-	else
-		local cam = workspace.CurrentCamera
-		local p = (cam and cam.CFrame.Position) or Vector3.zero
-		centerXZ = Vector2.new(p.X, p.Z)
-	end
-	self:step(centerXZ)
+        local center: Vector3
+        if typeof(pos) == "Vector3" then
+                center = pos
+        elseif typeof(pos) == "Vector2" then
+                center = Vector3.new(pos.X, 0, pos.Y)
+        else
+                local cam = workspace.CurrentCamera
+                center = (cam and cam.CFrame.Position) or Vector3.zero
+        end
+        self:step(center)
 end
 
 return ChunkManager

@@ -43,22 +43,22 @@ local function getChunkFolder()
 end
 
 local function claimMarker(key: string, center: Vector3, nonce: number)
-	local f = getChunkFolder()
-	local v = f:FindFirstChild(key)
-	if not v then
-		v = Instance.new("BoolValue")
-		v.Name = key
-		v.Value = false
-		v.Parent = f
-	end
-	v:SetAttribute("JobNonce", nonce)
-	v:SetAttribute("Pending", true)
-	pcall(function()
-		v:SetAttribute("cx", center.X)
-		v:SetAttribute("cy", center.Y)
-		v:SetAttribute("cz", center.Z)
-	end)
-	return v
+        local f = getChunkFolder()
+        local v = f:FindFirstChild(key)
+        if not v then
+                v = Instance.new("BoolValue")
+                v.Name = key
+                v.Value = false
+                v.Parent = f
+        end
+        v:SetAttribute("JobNonce", nonce)
+        v:SetAttribute("Pending", true)
+        pcall(function()
+                v:SetAttribute("cx", center.X)
+                v:SetAttribute("cy", center.Y)
+                v:SetAttribute("cz", center.Z)
+        end)
+        return v
 end
 
 local function markerAliveWithNonce(key: string, nonce: number)
@@ -88,23 +88,25 @@ end
 
 -- --- Worker inbox from ChunkManager --------------------------------
 script.Parent:BindToMessage("generateMesh", function(payload)
-	local key: string        = payload.Key
-	local origin: Vector3    = payload.Origin
-	local voxelSize: number  = payload.VoxelSize
-	local baseVoxel: number  = payload.BaseVoxelSize
-	local dims: Vector3int16 = payload.Dims
-	local lodLevel: number   = payload.LODLevel or 0
+        local key: string        = payload.Key
+        local origin: Vector3    = payload.Origin
+        local voxelSize: number  = payload.VoxelSize
+        local baseVoxel: number  = payload.BaseVoxelSize
+        local dims: Vector3int16 = payload.Dims
+        local lodLevel: number   = payload.LODLevel or 0
+        local chunkIndexY        = payload.ChunkIndexY
+        local baseSurfaceOffset  = payload.BaseSurfaceOffset or GROUND_RAISE_VOX
 
-	local nx, ny, nz = dims.X, dims.Y, dims.Z
-	local baseY = (GROUND_RAISE_VOX or 2.0) * (baseVoxel or voxelSize)
+        local nx, ny, nz = dims.X, dims.Y, dims.Z
+        local baseY = baseSurfaceOffset * (baseVoxel or voxelSize)
 
-	print(string.format("[Worker][DC] job %s LOD=%d origin %d,%d,%d grid %dx%dx%d baseY=%.2f vx=%.2f",
-		tostring(key), lodLevel, origin.X, origin.Y, origin.Z, nx, ny, nz, baseY, voxelSize))
+        print(string.format("[Worker][DC] job %s LOD=%d cy=%s origin %d,%d,%d grid %dx%dx%d baseY=%.2f vx=%.2f",
+                tostring(key), lodLevel, tostring(chunkIndexY), origin.X, origin.Y, origin.Z, nx, ny, nz, baseY, voxelSize))
 
-	-- Create/claim a marker NOW with a unique nonce
-	local nonce  = math.floor((os.clock() * 1000) % 2^31)
-	local center = origin + Vector3.new(nx*voxelSize*0.5, 0, nz*voxelSize*0.5)
-	claimMarker(key, center, nonce)
+        -- Create/claim a marker NOW with a unique nonce
+        local nonce  = math.floor((os.clock() * 1000) % 2^31)
+        local center = origin + Vector3.new(nx*voxelSize*0.5, ny*voxelSize*0.5, nz*voxelSize*0.5)
+        claimMarker(key, center, nonce)
 
 	-- Generate geometry
 	local verts, tris = dcGenerate(origin, voxelSize, nx, ny, nz, baseY)
@@ -132,13 +134,13 @@ script.Parent:BindToMessage("generateMesh", function(payload)
 		return
 	end
 
-	-- Choose per-LOD solid color + shading hint.
-	-- After generating geometry, decide whether to use flat shading based on predicted vertex count.
-	-- Flat shading duplicates vertices per triangle, so if the number of triangles is high, we may exceed
-	-- the EditableMesh vertex limit (˜60k)?782454775832638†screenshot?. Compute the predicted number of
-	-- vertices for flat shading (3 per triangle, or 6 if double-sided) and disable flat shading if
-	-- that would exceed ~55k vertices. This keeps chunks crisp when possible but falls back to smooth
-	-- shading for extremely detailed chunks to avoid build failures.
+        -- Choose per-LOD solid color + shading hint.
+        -- After generating geometry, decide whether to use flat shading based on predicted vertex count.
+        -- Flat shading duplicates vertices per triangle, so if the number of triangles is high, we may exceed
+        -- the EditableMesh vertex limit (~60k). Compute the predicted number of vertices for flat shading
+        -- (3 per triangle, or 6 if double-sided) and disable flat shading if that would exceed ~55k vertices.
+        -- This keeps chunks crisp when possible but falls back to smooth shading for extremely detailed
+        -- chunks to avoid build failures.
 	local predictedFlatVerts
 	do
 		local triPerFace = (BASE_DOUBLE_SIDED and (lodLevel <= 0)) and 6 or 3
@@ -171,17 +173,18 @@ script.Parent:BindToMessage("generateMesh", function(payload)
 		cfTarget = Enum.CollisionFidelity.Hull
 	end
 
-	managerActor:SendMessage("commitChunk", {
-		Key   = key,
-		Verts = verts,
-		Tris  = tris,
-		Opts  = {
+        managerActor:SendMessage("commitChunk", {
+                Key   = key,
+                Verts = verts,
+                Tris  = tris,
+                Opts  = {
 			DoubleSided     = BASE_DOUBLE_SIDED and (lodLevel <= 0),
 			UseVertexColors = false,        -- force solid per-face color
 			SolidColor      = solidColor,   -- LOD debug color
 			FlatShade       = flatShade,
 			CollisionFidelityTarget = cfTarget,
-		},
-		Nonce = nonce,
-	})
+                },
+                Nonce = nonce,
+                ChunkIndexY = chunkIndexY,
+        })
 end)

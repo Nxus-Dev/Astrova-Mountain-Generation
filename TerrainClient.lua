@@ -45,41 +45,50 @@ setupLighting(LIGHTING_MODE)
 -- DC streaming settings
 --------------------------------------------------------------------------------
 local SETTINGS = {
-	VoxelSize     = 4,     -- studs per voxel (base)
-	CellsPerAxis  = 64,    -- chunk width/length in cells (base)
-	YCells        = 20,    -- chunk height in cells (one vertical band)
+        VoxelSize     = 4,     -- studs per voxel (base)
+        CellsPerAxis  = 64,    -- chunk width/length in cells (base)
+        YCells        = 48,    -- chunk height in cells (supports stacked mountains)
 
-	-- Visible square (render distance) in rings.  With a large render radius,
-	-- many chunks will be streamed.  Setting this to 10 provides a 21×21
-	-- grid of chunks around the player.  Combine with larger LOD bands to
-	-- reduce detail as distance increases.
-	RenderRadius  = 10,
+        -- Visible square (render distance) in rings.  With a large render radius,
+        -- many chunks will be streamed.  Setting this to 9 provides a 19x19
+        -- grid of chunks around the player.  Combine with larger LOD bands to
+        -- reduce detail as distance increases.
+        RenderRadius  = 9,
 
-	-- Also used to pre-UPGRADE adjacent chunks to highest LOD before stepping in.
-	PreloadEdge   = 50,
-	-- Max number of worker Actors.  Increase this to allow more concurrent
-	-- Dual Contouring jobs when rendering a larger radius.  Be mindful of
-	-- memory limits; each worker holds geometry for its current job.
-	MaxWorkers    = 16,
+        -- Also used to pre-UPGRADE adjacent chunks to highest LOD before stepping in.
+        PreloadEdge   = 50,
+        -- Max number of worker Actors.  Increase this to allow more concurrent
+        -- Dual Contouring jobs when rendering a larger radius.  Be mindful of
+        -- memory limits; each worker holds geometry for its current job.
+        MaxWorkers    = 18,
 
-	-- How frequently to update the streaming logic (seconds).  Lower this
-	-- value to dispatch new chunk jobs more often, which can help when
-	-- increasing MaxWorkers or RenderRadius.  Values below ~0.10 may
-	-- introduce overhead; adjust as needed.
-	UpdateInterval = 0.15,
+        -- How frequently to update the streaming logic (seconds).  Lower this
+        -- value to dispatch new chunk jobs more often, which can help when
+        -- increasing MaxWorkers or RenderRadius.  Values below ~0.10 may
+        -- introduce overhead; adjust as needed.
+        UpdateInterval = 0.14,
 
-	-- LOD bands (Chebyshev ring distance).  For large render distances we
-	-- progressively decrease the resolution of far chunks to keep generation
-	-- time and memory manageable.  Each band specifies the maximum ring
-	-- distance and the voxel factor (CellsPerAxis / factor).  For example,
-	-- factor 4 produces 16×16×5 cells; factor 12 produces ~5×5×2 cells.
-	LODBands = {
-		{ maxDist = 1,  factor = 4  }, -- ring 0–1: high detail
-		{ maxDist = 3,  factor = 6  }, -- rings 2–3
-		{ maxDist = 6,  factor = 8  }, -- rings 4–6
-		{ maxDist = 10, factor = 12 }, -- rings 7–10
-		{ maxDist = math.huge, factor = 16 }, -- beyond: very coarse
-	},
+        -- Vertical streaming configuration.  Mountains rise several stacked
+        -- chunks, so bias the range upward while leaving a bit of depth for
+        -- caves/valleys beneath the player.  VerticalMargin extends the sampled
+        -- height bounds (studs) to ensure meshes overlap cleanly.
+        VerticalSpan = { Min = -2, Max = 6 },
+        VerticalMargin = 120,
+        BaseSurfaceOffset = 3.0, -- voxels; shared with Worker/SDF for consistent sea level
+        HeightCacheDuration = 2.0,
+
+        -- LOD bands (Chebyshev ring distance).  For large render distances we
+        -- progressively decrease the resolution of far chunks to keep generation
+        -- time and memory manageable.  Each band specifies the maximum ring
+        -- distance and the voxel factor (CellsPerAxis / factor).  For example,
+        -- factor 3 produces ~21k cells; factor 12 produces ~3.4k cells.
+        LODBands = {
+                { maxDist = 1,  factor = 3  }, -- ring 0-1: very high detail
+                { maxDist = 3,  factor = 5  }, -- rings 2-3
+                { maxDist = 6,  factor = 8  }, -- rings 4-6
+                { maxDist = 9,  factor = 12 }, -- rings 7-9
+                { maxDist = math.huge, factor = 16 }, -- beyond: very coarse
+        },
 }
 
 -- Actor template must exist: ReplicatedStorage.MesherActorTemplate (Actor)
